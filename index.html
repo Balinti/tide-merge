@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Tide Merge - Free HTML5 Game</title>
+<meta name="description" content="Play Tide Merge - Tap to merge colored waves as multiplying driftwood blocks your way.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a1628">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Tide Merge - Free HTML5 Game">
+<meta property="og:description" content="Play Tide Merge - Tap to merge colored waves as multiplying driftwood blocks your way.">
+<meta property="og:url" content="https://balinti.github.io/tide-merge/">
+<meta property="og:image" content="https://balinti.github.io/tide-merge/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Tide Merge - Free HTML5 Game">
+<meta name="twitter:description" content="Play Tide Merge - Tap to merge colored waves as multiplying driftwood blocks your way.">
+<meta name="twitter:image" content="https://balinti.github.io/tide-merge/og-image.png">
+<link rel="canonical" href="https://balinti.github.io/tide-merge/">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "VideoGame",
+  "name": "Tide Merge",
+  "description": "Tap to merge colored waves as multiplying driftwood blocks your way.",
+  "url": "https://balinti.github.io/tide-merge/",
+  "genre": ["Casual", "Arcade"],
+  "gamePlatform": "Web Browser",
+  "applicationCategory": "Game",
+  "operatingSystem": "Any",
+  "image": "https://balinti.github.io/tide-merge/og-image.png",
+  "author": {
+    "@type": "Person",
+    "name": "Balinti"
+  }
+}
+</script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #05101f;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    touch-action: manipulation;
+  }
+  #container {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    height: 100vh;
+    max-height: 750px;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <canvas id="c"></canvas>
+</div>
+<script>
+(function(){
+'use strict';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const LANES = 4;
+const WALL_X_FRAC = 0.13;    // wall x as fraction of canvas width
+const WALL_W_FRAC = 0.035;
+const GATE_W_FRAC = 0.14;
+const GATE_SPEED_BASE = 0.22; // fraction of canvas width per second
+const MAX_PARTICLES = 120;
+const PALETTE = [
+  { h:200, s:85, l:60, name:'Blue'   },
+  { h:175, s:80, l:55, name:'Teal'   },
+  { h:270, s:75, l:65, name:'Purple' },
+  { h:30,  s:90, l:60, name:'Orange' },
+  { h:340, s:80, l:62, name:'Rose'   },
+];
+const LS_KEY = 'tidemerge_hi';
+
+// ─── Canvas Setup ──────────────────────────────────────────────────────────────
+const container = document.getElementById('container');
+const canvas    = document.getElementById('c');
+const ctx       = canvas.getContext('2d');
+let W, H, DPR, LANE_H, WALL_X, WALL_W, GATE_W;
+
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W   = container.clientWidth;
+  H   = container.clientHeight;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  LANE_H = H / LANES;
+  WALL_X = W * WALL_X_FRAC;
+  WALL_W = W * WALL_W_FRAC;
+  GATE_W = W * GATE_W_FRAC;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state       = 'start';  // 'start' | 'playing' | 'gameover'
+let score       = 0;
+let hi          = parseInt(localStorage.getItem(LS_KEY)) || 0;
+let strikes     = 0;
+let combo       = 0;
+let comboMax    = 0;
+let elapsed     = 0;
+let lastTime    = 0;
+let colorIdx    = 0;
+let colorT      = 0;       // time since last color advance (auto-cycles)
+let COLOR_CYCLE_TIME = 2.2; // seconds between auto color advances
+let shakeT      = 0;
+let shakeAmt    = 0;
+let redVigT     = 0;
+let pulseRings  = [];      // { x, y, r, maxR, alpha, color }
+let bloomT      = 0;
+let bloomColor  = null;
+let comboTexts  = [];      // { text, x, y, alpha, scale, vy }
+let particles   = [];
+let gates       = [];
+let waveT       = 0;
+let spawnTimer  = 0;
+let nextGapTime = 0;
+let speedMult   = 1;
+let strikeFlash = [false,false,false,false]; // per lane
+let pendingGateEval = []; // gates to evaluate on pulse
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function hsl(h,s,l,a=1){ return `hsla(${h},${s}%,${l}%,${a})`; }
+function clamp(v,mn,mx){ return Math.min(mx,Math.max(mn,v)); }
+function rand(a,b){ return a + Math.random()*(b-a); }
+function randInt(a,b){ return Math.floor(rand(a,b+1)); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function easeOut(t){ return 1-(1-t)*(1-t); }
+
+function curColor(){ return PALETTE[colorIdx]; }
+
+// ─── Particles ────────────────────────────────────────────────────────────────
+function spawnBreak(x, lane, col, count=14){
+  const cy = (lane+0.5)*LANE_H;
+  for(let i=0;i<count && particles.length<MAX_PARTICLES;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = rand(40,160);
+    const isCircle = Math.random()<0.4;
+    particles.push({
+      x, y:cy,
+      vx: Math.cos(ang)*spd,
+      vy: Math.sin(ang)*spd - rand(20,80),
+      life:1, decay: rand(0.8,1.4),
+      size: rand(2,6),
+      h:col.h, s:col.s, l:col.l,
+      circle: isCircle
+    });
+  }
+}
+
+function spawnStrikeSparks(lane){
+  const cx = WALL_X + WALL_W/2;
+  const cy = (lane+0.5)*LANE_H;
+  for(let i=0;i<12 && particles.length<MAX_PARTICLES;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = rand(60,200);
+    particles.push({
+      x:cx, y:cy,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd,
+      life:1, decay:rand(1.5,2.5),
+      size:rand(2,5),
+      h:0, s:70, l:55,
+      circle:true
+    });
+  }
+}
+
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+    p.vy+=120*dt; // gravity
+    p.life-=p.decay*dt;
+    if(p.life<=0) particles.splice(i,1);
+  }
+}
+
+function drawParticles(){
+  for(const p of particles){
+    ctx.save();
+    ctx.globalAlpha = Math.max(0,p.life);
+    ctx.fillStyle = hsl(p.h,p.s,p.l);
+    if(p.circle){
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,p.size,0,Math.PI*2);
+      ctx.fill();
+    } else {
+      ctx.fillRect(p.x-p.size/2, p.y-p.size/2, p.size, p.size*1.5);
+    }
+    ctx.restore();
+  }
+}
+
+// ─── Gate spawning ────────────────────────────────────────────────────────────
+function difficultyParams(){
+  const t = elapsed;
+  const speed = clamp(GATE_SPEED_BASE + t*0.008, GATE_SPEED_BASE, 0.62);
+  const gapMin = clamp(0.55 - t*0.006, 0.18, 0.55);
+  const gapMax = clamp(0.85 - t*0.007, 0.28, 0.85);
+  const multiLaneChance = clamp(0.15 + t*0.01, 0.15, 0.65);
+  const mudChance = t > 45 ? clamp((t-45)*0.012, 0, 0.28) : 0;
+  return { speed, gapMin, gapMax, multiLaneChance, mudChance };
+}
+
+function spawnGate(){
+  const dp = difficultyParams();
+  speedMult = dp.speed;
+
+  // decide which lanes this gate occupies (1-3 consecutive or random)
+  const maxLanes = elapsed < 10 ? 1 : elapsed < 25 ? 2 : 3;
+  let laneCount = 1;
+  if(maxLanes>1 && Math.random()<dp.multiLaneChance){
+    laneCount = Math.random()<0.4 ? Math.min(maxLanes,3) : 2;
+  }
+  const startLane = randInt(0, LANES-laneCount);
+  const colIdx = randInt(0, PALETTE.length-1);
+  const col = PALETTE[colIdx];
+  const isMud = Math.random() < dp.mudChance;
+
+  const segments = [];
+  for(let i=0;i<laneCount;i++){
+    segments.push({
+      lane: startLane+i,
+      colIdx,
+      hits: isMud ? 2 : 1, // mud needs 2 hits
+      cracked: false
+    });
+  }
+
+  gates.push({
+    x: W + GATE_W,
+    w: GATE_W,
+    segments,
+    evaluated: false,
+    alive: true
+  });
+
+  // schedule next spawn
+  nextGapTime = rand(dp.gapMin, dp.gapMax);
+  spawnTimer = 0;
+}
+
+// ─── Pulse ────────────────────────────────────────────────────────────────────
+function doPulse(){
+  if(state !== 'playing') return;
+
+  const col = curColor();
+  // visual pulse ring
+  pulseRings.push({
+    x: WALL_X + WALL_W/2,
+    y: H/2,
+    r: 0,
+    maxR: Math.max(W,H)*0.55,
+    alpha:0.7,
+    h:col.h, s:col.s, l:col.l
+  });
+  bloomT = 0.25;
+  bloomColor = col;
+
+  // evaluate gates overlapping or near the wall
+  let cleared = 0;
+  let totalVisible = 0;
+
+  for(const gate of gates){
+    if(!gate.alive) continue;
+    const gx = gate.x;
+    // gate is "near wall" if it overlaps wall region or is within 1 gate-width
+    const wallRight = WALL_X + WALL_W;
+    const wallLeft  = WALL_X - GATE_W*0.5;
+    const inRange   = gx < wallRight + GATE_W && gx + gate.w > wallLeft;
+    if(!inRange) continue;
+
+    for(const seg of gate.segments){
+      if(seg.hits <= 0) continue;
+      totalVisible++;
+      if(seg.colIdx === colorIdx){
+        seg.hits--;
+        if(seg.hits <= 0){
+          cleared++;
+          spawnBreak(gx + gate.w/2, seg.lane, col, 16);
+        } else {
+          seg.cracked = true;
+          // small spark
+          spawnBreak(gx + gate.w/2, seg.lane, col, 6);
+        }
+      }
+    }
+
+    // check if gate fully cleared
+    const allClear = gate.segments.every(s=>s.hits<=0);
+    if(allClear){
+      gate.alive = false;
+    }
+  }
+
+  if(cleared>0){
+    combo++;
+    comboMax = Math.max(comboMax, combo);
+    const mult = Math.min(combo,8);
+    const pts = cleared * mult;
+    score += pts;
+    // shake on big clear
+    if(cleared>=3 || combo>=5){
+      shakeT=0.18; shakeAmt=3;
+    }
+    // combo text
+    const cx = WALL_X + WALL_W + 30;
+    const cy = H*0.38;
+    if(combo>1){
+      comboTexts.push({
+        text:`x${combo}!`, x:cx, y:cy,
+        alpha:1, scale:1.2+combo*0.08, vy:-55
+      });
+    }
+    if(cleared===totalVisible && totalVisible>0 && cleared>=2){
+      comboTexts.push({
+        text:'PERFECT!', x:cx, y:cy+28,
+        alpha:1, scale:1.8, vy:-40
+      });
+      score += 5;
+      shakeT=0.15; shakeAmt=2.5;
+    }
+  } else {
+    combo = 0;
+  }
+
+  // advance color on pulse
+  advanceColor();
+}
+
+function advanceColor(){
+  colorIdx = (colorIdx+1) % PALETTE.length;
+  colorT = 0;
+}
+
+// ─── Strike ───────────────────────────────────────────────────────────────────
+function doStrike(lane){
+  strikes++;
+  combo = 0;
+  redVigT = 0.25;
+  shakeT  = 0.35;
+  shakeAmt = 6;
+  strikeFlash[lane] = true;
+  spawnStrikeSparks(lane);
+  setTimeout(()=>{ strikeFlash[lane]=false; }, 300);
+  if(strikes >= 3) endGame();
+}
+
+function endGame(){
+  state = 'gameover';
+  if(score > hi){
+    hi = score;
+    localStorage.setItem(LS_KEY, hi);
+  }
+  shakeT = 0.6; shakeAmt = 10;
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+function update(dt){
+  elapsed += dt;
+  waveT   += dt;
+  colorT  += dt;
+
+  // auto cycle color
+  if(colorT >= COLOR_CYCLE_TIME){
+    advanceColor();
+  }
+
+  // spawn gates
+  spawnTimer += dt;
+  if(spawnTimer >= nextGapTime){
+    spawnGate();
+  }
+
+  const gateSpeed = W * speedMult * dt;
+
+  // move gates
+  for(let i=gates.length-1;i>=0;i--){
+    const gate = gates[i];
+    if(!gate.alive){ gates.splice(i,1); continue; }
+    gate.x -= gateSpeed;
+
+    // collision with wall
+    if(!gate.evaluated && gate.x < WALL_X + WALL_W && gate.x + gate.w > WALL_X){
+      gate.evaluated = true;
+      // check each segment for mismatch
+      for(const seg of gate.segments){
+        if(seg.hits > 0 && seg.colIdx !== colorIdx){
+          doStrike(seg.lane);
+          if(state==='gameover') return;
+        }
+        // correct-color segments passthrough (pulse was meant to clear them before wall)
+        // if somehow still alive and correct color at wall, give partial credit
+        if(seg.hits > 0 && seg.colIdx === colorIdx){
+          seg.hits = 0;
+          score += 1;
+          spawnBreak(WALL_X, seg.lane, curColor(), 8);
+        }
+      }
+      gate.alive = false;
+    }
+
+    // off screen left
+    if(gate.x + gate.w < 0){
+      // missed gate = strike on remaining segments
+      if(!gate.evaluated){
+        for(const seg of gate.segments){
+          if(seg.hits>0){
+            doStrike(seg.lane);
+            if(state==='gameover') return;
+          }
+        }
+      }
+      gates.splice(i,1);
+    }
+  }
+
+  // update fx
+  if(shakeT>0) shakeT -= dt;
+  if(redVigT>0) redVigT -= dt;
+  if(bloomT>0) bloomT -= dt;
+
+  for(let i=pulseRings.length-1;i>=0;i--){
+    const r=pulseRings[i];
+    r.r += dt * r.maxR * 2.5;
+    r.alpha -= dt * 2.5;
+    if(r.alpha<=0) pulseRings.splice(i,1);
+  }
+
+  for(let i=comboTexts.length-1;i>=0;i--){
+    const t=comboTexts[i];
+    t.y += t.vy*dt; t.alpha -= dt*1.6;
+    if(t.alpha<=0) comboTexts.splice(i,1);
+  }
+
+  updateParticles(dt);
+}
+
+// ─── Draw ─────────────────────────────────────────────────────────────────────
+function drawBg(){
+  // base gradient
+  const grad = ctx.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0,'#050f1e');
+  grad.addColorStop(1,'#081428');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,W,H);
+}
+
+function drawLanes(){
+  for(let i=0;i<LANES;i++){
+    const y = i*LANE_H;
+    const col = curColor();
+    // subtle lane tint
+    ctx.fillStyle = hsl(col.h, 20, 10, 0.3 + (i%2)*0.07);
+    ctx.fillRect(0, y, W, LANE_H);
+
+    // lane separator
+    if(i>0){
+      ctx.strokeStyle = hsl(col.h,30,30,0.35);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0,y); ctx.lineTo(W,y);
+      ctx.stroke();
+    }
+
+    // wave wobble on right edge (moving highlight)
+    const wAmp = LANE_H * 0.045;
+    const freqY = 1.2 / LANE_H;
+    ctx.save();
+    ctx.beginPath();
+    const cx = WALL_X + WALL_W;
+    for(let px=cx;px<=W;px+=4){
+      const off = Math.sin(waveT*1.8 + px*0.015 + i*1.1) * wAmp;
+      if(px===cx) ctx.moveTo(px, y + off);
+      else ctx.lineTo(px, y + off + LANE_H*0.5);
+    }
+    ctx.strokeStyle = hsl(col.h,60,60,0.04 + 0.02*Math.sin(waveT+i));
+    ctx.lineWidth=2; ctx.stroke(); ctx.restore();
+
+    // moving highlight streak
+    const streakX = ((waveT*0.35 + i*0.28)%1.2) * W;
+    const sg = ctx.createLinearGradient(streakX-30,0,streakX+40,0);
+    sg.addColorStop(0,hsl(col.h,70,80,0));
+    sg.addColorStop(0.5,hsl(col.h,70,80,0.07));
+    sg.addColorStop(1,hsl(col.h,70,80,0));
+    ctx.fillStyle = sg;
+    ctx.fillRect(0, y, W, LANE_H);
+
+    // strike flash overlay
+    if(strikeFlash[i]){
+      ctx.fillStyle = 'rgba(255,60,60,0.35)';
+      ctx.fillRect(0, y, W, LANE_H);
+    }
+  }
+}
+
+function drawWall(){
+  const col = curColor();
+  const t2 = elapsed*3;
+  const pulseGlow = 0.6 + 0.4*Math.sin(t2);
+
+  // wall glow
+  const wg = ctx.createLinearGradient(WALL_X - WALL_W*2, 0, WALL_X + WALL_W*3, 0);
+  wg.addColorStop(0, hsl(col.h, col.s, col.l, 0));
+  wg.addColorStop(0.4, hsl(col.h, col.s, col.l, 0.25*pulseGlow));
+  wg.addColorStop(1, hsl(col.h, col.s, col.l, 0));
+  ctx.fillStyle = wg;
+  ctx.fillRect(WALL_X - WALL_W*2, 0, WALL_W*7, H);
+
+  // wall body
+  const wallGrad = ctx.createLinearGradient(WALL_X, 0, WALL_X+WALL_W, 0);
+  wallGrad.addColorStop(0, hsl(col.h, col.s, col.l, 0.85));
+  wallGrad.addColorStop(0.6, hsl(col.h, col.s, col.l+10, 0.95));
+  wallGrad.addColorStop(1, hsl(col.h, col.s, col.l, 0.7));
+  ctx.fillStyle = wallGrad;
+  ctx.beginPath();
+  ctx.roundRect(WALL_X, 6, WALL_W, H-12, 3);
+  ctx.fill();
+
+  // shimmer line
+  ctx.strokeStyle = hsl(col.h, 90, 90, 0.5*pulseGlow);
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(WALL_X + WALL_W*0.45, 10);
+  ctx.lineTo(WALL_X + WALL_W*0.45, H-10);
+  ctx.stroke();
+
+  // color label
+  ctx.save();
+  ctx.font = `bold ${WALL_W*2.2}px system-ui`;
+  ctx.fillStyle = hsl(col.h, 80, 92, 0.9);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.save();
+  ctx.translate(WALL_X - WALL_W*0.8, H/2);
+  ctx.rotate(-Math.PI/2);
+  ctx.fillText(col.name.toUpperCase(), 0, 0);
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawGates(){
+  for(const gate of gates){
+    if(!gate.alive) continue;
+    for(const seg of gate.segments){
+      if(seg.hits<=0) continue;
+      const col = PALETTE[seg.colIdx];
+      const y   = seg.lane * LANE_H;
+      const x   = gate.x;
+      const w   = gate.w;
+      const h   = LANE_H;
+      const pad = 3;
+
+      // shadow
+      ctx.shadowColor = hsl(col.h,col.s,col.l,0.4);
+      ctx.shadowBlur  = 8;
+
+      // gate body
+      const gg = ctx.createLinearGradient(x, y, x+w, y+h);
+      gg.addColorStop(0, hsl(col.h, col.s-10, col.l-10, 0.92));
+      gg.addColorStop(0.5, hsl(col.h, col.s, col.l, 1));
+      gg.addColorStop(1, hsl(col.h, col.s-10, col.l-15, 0.92));
+      ctx.fillStyle = gg;
+      ctx.beginPath();
+      ctx.roundRect(x+pad, y+pad, w-pad*2, h-pad*2, 4);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      // crack overlay for mud
+      if(seg.cracked){
+        ctx.save();
+        ctx.globalAlpha=0.55;
+        ctx.strokeStyle='#fff';
+        ctx.lineWidth=1.5;
+        const cx2=x+w*0.4, cy2=y+h*0.3;
+        ctx.beginPath();
+        ctx.moveTo(cx2,cy2); ctx.lineTo(cx2+4,cy2+5);
+        ctx.lineTo(cx2+2,cy2+9); ctx.lineTo(cx2+7,cy2+14);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(cx2+2,cy2+5); ctx.lineTo(cx2-3,cy2+8);
+        ctx.stroke();
+        ctx.restore();
+        // tint
+        ctx.fillStyle='rgba(0,0,0,0.22)';
+        ctx.beginPath();
+        ctx.roundRect(x+pad,y+pad,w-pad*2,h-pad*2,4);
+        ctx.fill();
+      }
+
+      // stripe accent
+      ctx.fillStyle = hsl(col.h, col.s, col.l+22, 0.45);
+      ctx.fillRect(x+pad+3, y+pad+4, 3, h-pad*2-8);
+
+      // if mud (2 hits), show log texture lines
+      if(seg.hits===2){
+        ctx.strokeStyle = hsl(col.h, col.s-20, col.l-25, 0.5);
+        ctx.lineWidth=1;
+        for(let li=0;li<3;li++){
+          const lx = x + w*0.25 + li*(w*0.22);
+          ctx.beginPath();
+          ctx.moveTo(lx, y+pad+3);
+          ctx.bezierCurveTo(lx+3,y+h*0.5-2,lx-2,y+h*0.5+2,lx,y+h-pad-3);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+}
+
+function drawPulseRings(){
+  for(const r of pulseRings){
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.r, 0, Math.PI*2);
+    ctx.strokeStyle = hsl(r.h, r.s, r.l, Math.max(0,r.alpha));
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+  }
+}
+
+function drawBloom(){
+  if(bloomT<=0 || !bloomColor) return;
+  const a = clamp(bloomT/0.25, 0, 1) * 0.18;
+  ctx.fillStyle = hsl(bloomColor.h, bloomColor.s, bloomColor.l, a);
+  ctx.fillRect(0,0,W,H);
+}
+
+function drawComboTexts(){
+  for(const t of comboTexts){
+    ctx.save();
+    ctx.globalAlpha = Math.max(0,t.alpha);
+    ctx.font = `bold ${Math.round(16*t.scale)}px system-ui`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = 'rgba(255,255,200,0.8)';
+    ctx.shadowBlur = 8;
+    ctx.fillText(t.text, t.x, t.y);
+    ctx.restore();
+  }
+}
+
+function drawRedVig(){
+  if(redVigT<=0) return;
+  const a = clamp(redVigT/0.25,0,1)*0.45;
+  const rg = ctx.createRadialGradient(W/2,H/2,H*0.2,W/2,H/2,H*0.75);
+  rg.addColorStop(0,'rgba(180,0,0,0)');
+  rg.addColorStop(1,`rgba(180,0,0,${a})`);
+  ctx.fillStyle=rg;
+  ctx.fillRect(0,0,W,H);
+}
+
+function drawHUD(){
+  const col=curColor();
+  // score
+  ctx.save();
+  ctx.font='bold 22px system-ui';
+  ctx.fillStyle='rgba(255,255,255,0.92)';
+  ctx.textAlign='right';
+  ctx.textBaseline='top';
+  ctx.fillText(score, W-12, 10);
+  ctx.font='12px system-ui';
+  ctx.fillStyle='rgba(255,255,255,0.45)';
+  ctx.fillText(`BEST ${hi}`, W-12, 36);
+  ctx.restore();
+
+  // strikes (hearts)
+  for(let i=0;i<3;i++){
+    const x = W-12 - i*22;
+    ctx.save();
+    ctx.font='15px system-ui';
+    ctx.textAlign='right';
+    ctx.textBaseline='bottom';
+    ctx.fillStyle = i < (3-strikes) ? hsl(col.h,70,70) : 'rgba(80,80,100,0.4)';
+    ctx.fillText('●', x, H-10);
+    ctx.restore();
+  }
+
+  // color ring indicator
+  const irx = WALL_X + WALL_W + 18;
+  const iry = 18;
+  ctx.beginPath();
+  ctx.arc(irx, iry, 8, 0, Math.PI*2);
+  ctx.strokeStyle = hsl(col.h,col.s,col.l);
+  ctx.lineWidth=2.5;
+  ctx.stroke();
+  ctx.fillStyle = hsl(col.h,col.s,col.l,0.25);
+  ctx.fill();
+
+  // timer bar (color cycle progress)
+  const barW = 50;
+  const barH = 4;
+  const bx = WALL_X + WALL_W + 8;
+  const by = 30;
+  const prog = clamp(colorT/COLOR_CYCLE_TIME, 0, 1);
+  ctx.fillStyle='rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.roundRect(bx,by,barW,barH,2); ctx.fill();
+  ctx.fillStyle=hsl(col.h,col.s,col.l,0.7);
+  ctx.beginPath(); ctx.roundRect(bx,by,barW*prog,barH,2); ctx.fill();
+}
+
+function drawStart(){
+  ctx.save();
+  ctx.fillStyle='rgba(5,15,30,0.78)';
+  ctx.fillRect(0,0,W,H);
+
+  const col=curColor();
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+
+  ctx.font=`bold ${Math.round(W*0.11)}px system-ui`;
+  ctx.fillStyle=hsl(col.h,col.s,col.l);
+  ctx.shadowColor=hsl(col.h,col.s,col.l,0.7);
+  ctx.shadowBlur=18;
+  ctx.fillText('TIDE', W/2, H*0.35);
+  ctx.fillText('MERGE', W/2, H*0.35+W*0.12+6);
+  ctx.shadowBlur=0;
+
+  ctx.font=`${Math.round(W*0.045)}px system-ui`;
+  ctx.fillStyle='rgba(180,210,255,0.75)';
+  ctx.fillText('Tap to pulse • Match colors • Survive', W/2, H*0.58);
+
+  // animated tap icon
+  const tp = 0.7+0.3*Math.sin(elapsed*3);
+  ctx.font=`${Math.round(W*0.13*tp)}px system-ui`;
+  ctx.fillStyle=`rgba(255,255,255,${0.5+0.4*tp})`;
+  ctx.fillText('TAP', W/2, H*0.72);
+
+  if(hi>0){
+    ctx.font=`${Math.round(W*0.038)}px system-ui`;
+    ctx.fillStyle='rgba(255,255,255,0.45)';
+    ctx.fillText(`Best: ${hi}`, W/2, H*0.82);
+  }
+  ctx.restore();
+}
+
+function drawGameOver(){
+  ctx.save();
+  ctx.fillStyle='rgba(5,15,30,0.82)';
+  ctx.fillRect(0,0,W,H);
+
+  const col=PALETTE[1];
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+
+  ctx.font=`bold ${Math.round(W*0.09)}px system-ui`;
+  ctx.fillStyle='rgba(255,100,100,0.92)';
+  ctx.shadowColor='rgba(255,60,60,0.5)'; ctx.shadowBlur=14;
+  ctx.fillText('GAME OVER', W/2, H*0.3);
+  ctx.shadowBlur=0;
+
+  ctx.font=`bold ${Math.round(W*0.16)}px system-ui`;
+  ctx.fillStyle='rgba(255,255,255,0.95)';
+  ctx.fillText(score, W/2, H*0.47);
+
+  ctx.font=`${Math.round(W*0.04)}px system-ui`;
+  ctx.fillStyle='rgba(180,210,255,0.6)';
+  ctx.fillText(`BEST  ${hi}`, W/2, H*0.575);
+
+  if(comboMax>1){
+    ctx.font=`${Math.round(W*0.036)}px system-ui`;
+    ctx.fillStyle='rgba(180,210,255,0.5)';
+    ctx.fillText(`Max combo  x${comboMax}`, W/2, H*0.635);
+  }
+
+  const tp=0.7+0.3*Math.sin(elapsed*3);
+  ctx.font=`bold ${Math.round(W*0.055*tp)}px system-ui`;
+  ctx.fillStyle=`rgba(255,255,255,${0.5+0.4*tp})`;
+  ctx.fillText('TAP TO RETRY', W/2, H*0.76);
+  ctx.restore();
+}
+
+// ─── Main loop ─────────────────────────────────────────────────────────────────
+function startGame(){
+  state='playing';
+  score=0; strikes=0; combo=0; comboMax=0;
+  elapsed=0; lastTime=0; colorIdx=0; colorT=0;
+  shakeT=0; shakeAmt=0; redVigT=0; bloomT=0;
+  bloomColor=null; waveT=0; spawnTimer=0;
+  nextGapTime=0.5; speedMult=GATE_SPEED_BASE;
+  pulseRings=[]; comboTexts=[]; particles=[]; gates=[];
+  strikeFlash.fill(false);
+  COLOR_CYCLE_TIME = 2.2;
+}
+
+function frame(ts){
+  requestAnimationFrame(frame);
+
+  const dt = Math.min((ts - (lastTime||ts)) / 1000, 0.05);
+  lastTime = ts;
+
+  // screen shake
+  let sx=0, sy=0;
+  if(shakeT>0){
+    const sp = shakeAmt * (shakeT/0.5);
+    sx = (Math.random()-0.5)*sp*2;
+    sy = (Math.random()-0.5)*sp*2;
+  }
+
+  ctx.save();
+  ctx.translate(sx,sy);
+
+  drawBg();
+
+  if(state==='start'){
+    elapsed += dt;
+    drawLanes();
+    drawWall();
+    drawStart();
+  } else if(state==='playing'){
+    update(dt);
+    drawLanes();
+    drawGates();
+    drawPulseRings();
+    drawWall();
+    drawBloom();
+    drawParticles();
+    drawComboTexts();
+    drawRedVig();
+    drawHUD();
+  } else if(state==='gameover'){
+    if(shakeT>0){ shakeT-=dt; }
+    drawLanes();
+    drawGates();
+    drawPulseRings();
+    drawWall();
+    drawParticles();
+    updateParticles(dt);
+    drawRedVig();
+    drawGameOver();
+    elapsed += dt;
+  }
+
+  ctx.restore();
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+function handleInput(){
+  if(state==='start')    { startGame(); return; }
+  if(state==='gameover') { startGame(); return; }
+  if(state==='playing')  { doPulse(); }
+}
+
+canvas.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  handleInput();
+}, {passive:false});
+
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space' || e.code==='Enter'){
+    e.preventDefault();
+    handleInput();
+  }
+});
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
